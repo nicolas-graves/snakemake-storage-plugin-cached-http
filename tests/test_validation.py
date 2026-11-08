@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: MIT
+import hashlib
 import zipfile
 
 import pytest
@@ -44,6 +45,24 @@ def test_rejected_staged_input_is_discarded_from_cache(tmp_path):
         materialize_validated(staged, tmp_path / "out.xlsx", cache=tmp_path / "cache")
     assert cache.inspect(request) is None
     assert not (tmp_path / "out.xlsx").exists()
+
+
+def test_sha256_pin_is_checked_and_a_mismatch_is_discarded_from_cache(tmp_path):
+    body = b"a,b\n1,2\n"
+    cache, request, staged = _staged(tmp_path, body)
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        materialize_validated(staged, tmp_path / "out.csv", sha256="0" * 64, cache=tmp_path / "cache")
+    assert cache.inspect(request) is None
+    assert not (tmp_path / "out.csv").exists()
+
+
+def test_matching_sha256_pin_publishes_and_keeps_the_cache(tmp_path):
+    body = b"a,b\n1,2\n"
+    cache, request, staged = _staged(tmp_path, body)
+    pinned = hashlib.sha256(body).hexdigest().upper()
+    materialize_validated(staged, tmp_path / "out.csv", sha256=pinned, cache=tmp_path / "cache")
+    assert (tmp_path / "out.csv").read_bytes() == body
+    assert cache.inspect(request) is not None
 
 
 def test_cache_root_defaults_to_provider_environment(tmp_path, monkeypatch):

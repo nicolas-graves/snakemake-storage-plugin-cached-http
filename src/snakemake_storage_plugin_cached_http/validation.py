@@ -15,7 +15,12 @@ import platformdirs
 from .cache import Cache, RequestIdentity, atomic_copy, checksum
 
 
-def validate_file(path, format=None, *, reject_api_errors=False):
+def validate_file(path, format=None, *, reject_api_errors=False, sha256=None):
+    """Raise ``ValueError`` unless ``path`` looks like a ``format`` source document.
+
+    ``sha256``, when given, is the hex digest the publisher's file is pinned to; any
+    other body is rejected after the format checks.
+    """
     path = Path(path)
     kind = format or path.suffix.lstrip(".").lower()
     with path.open("rb") as stream:
@@ -41,6 +46,10 @@ def validate_file(path, format=None, *, reject_api_errors=False):
         document = json.loads(path.read_bytes())
         if reject_api_errors and isinstance(document, dict) and "error" in document:
             raise ValueError(f"Source API error: {document['error']}")
+    if sha256 is not None:
+        actual = checksum(path)
+        if actual != sha256.lower():
+            raise ValueError(f"SHA-256 mismatch: {actual} != pinned {sha256.lower()}")
 
 
 def discard_staged(source, cache=None):
@@ -73,16 +82,17 @@ def discard_staged(source, cache=None):
 
 
 def materialize_validated(
-    source, destination, format=None, *, reject_api_errors=False, cache=None
+    source, destination, format=None, *, reject_api_errors=False, sha256=None, cache=None
 ):
-    """Validate and atomically copy; leave an existing destination intact on error.
+    """Validate (see ``validate_file``) and atomically copy; leave an existing destination
+    intact on error.
 
-    A rejected storage input is also discarded from the persistent cache it was
+    A rejected storage input, including one whose ``sha256`` differs from the pin, is also discarded from the persistent cache it was
     staged from (``cache``, see ``discard_staged``) so it is not reused.
     """
     kind = format or Path(destination).suffix.lstrip(".").lower()
     try:
-        validate_file(source, kind, reject_api_errors=reject_api_errors)
+        validate_file(source, kind, reject_api_errors=reject_api_errors, sha256=sha256)
     except (ValueError, zipfile.BadZipFile):
         discard_staged(source, cache)
         raise

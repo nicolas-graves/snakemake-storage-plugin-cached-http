@@ -71,7 +71,8 @@ bytes by editing a hardlink. No scientific format assumptions are applied.
 Consumers may explicitly call `validation.validate_file` or
 `validation.materialize_validated` before publishing their own raw outputs.
 These opt-in checks reject empty/HTML responses and validate selected standard
-file signatures, ZIP integrity and JSON syntax. JSON API error interpretation
+file signatures, ZIP integrity, JSON syntax and, when a `sha256=` pin is
+given, the publisher's digest. JSON API error interpretation
 is separately opt-in. They do not change provider policy or replace scientific
 schema validation in the consuming workflow.
 

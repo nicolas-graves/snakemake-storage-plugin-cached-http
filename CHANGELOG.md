@@ -7,6 +7,10 @@ SPDX-License-Identifier: CC-BY-4.0
 
 ## Unreleased
 
+- `validation.validate_file` and `materialize_validated` take an optional
+  `sha256=` pin (hex digest, case-insensitive); a body with another digest is
+  rejected like any failed check, so `materialize_validated` also discards it from
+  the persistent cache instead of failing on it until the cache is purged.
 - A response whose `Vary` names only CORS request headers (`Origin`,
   `Access-Control-Request-Method`, `Access-Control-Request-Headers`) is cacheable
   when the request sent none of them, as for INSEE's Melodi file API.
