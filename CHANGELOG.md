@@ -7,6 +7,16 @@ SPDX-License-Identifier: CC-BY-4.0
 
 ## Unreleased
 
+- `Cache.inspect` no longer re-hashes unchanged bodies: a best-effort stat stamp
+  (`v1/<key>/<sha256>.stamp`, size, mtime, ctime, inode, device; ignored within 2 s
+  of the last change) lets it trust the receipt's SHA-256, and an in-place rewrite,
+  replacement or truncation still invalidates it. This saves about 4.5 s of CPU per
+  dry run on a large workflow. `Cache.materialize` hashes the bytes it copies and
+  raises `CorruptEntry` before publishing a mismatch, and a retrieval then downloads
+  again. The publisher checksum is verified where it is written (publication and the
+  304 path), not on every inspection. `Cache.inspect(deep=True)`, `Cache(deep_verify=True)`
+  and the provider setting `deep_verify_cache` always re-hash. The receipt format
+  and schema are unchanged; older entries get a stamp on their first inspection.
 - `validation.validate_file` and `materialize_validated` take an optional
   `sha256=` pin (hex digest, case-insensitive); a body with another digest is
   rejected like any failed check, so `materialize_validated` also discards it from

@@ -52,6 +52,7 @@ provider.
 | `headers` | `{}` | Representation headers; configure in the Snakefile/Python API |
 | `discard_response_cookies` | `False` | Explicitly permit public responses that set cookies; discard every cookie |
 | `skip_remote_checks` | `False` | Suppress inventory metadata probes; retrieval may still use the network |
+| `deep_verify_cache` | `False` | Re-hash every cached body on each inspection instead of trusting its stat stamp |
 | `max_concurrent_downloads` | `3` | Maximum HTTP connections per provider instance |
 
 Scalar settings except concurrency support plugin environment variables, e.g.
@@ -103,9 +104,13 @@ and DE queries cannot collide; secrets and query strings never appear in filenam
 Receipts include public URLs and permitted headers, so the cache directory itself
 must have appropriate filesystem access controls.
 
-Every cache hit checks size, SHA-256 and any publisher checksum. Local integrity
-hashes do not establish publisher authenticity. Corrupt entries are misses online
-and errors offline. Per-identity POSIX process locks deduplicate writers, and
+Every cache hit checks the receipt and the body's size, and trusts the body's
+SHA-256 only while a stat stamp (`<sha256>.stamp`: size, mtime, ctime, inode, device)
+still matches; otherwise it hashes the body again. The bytes handed to a job are
+always hashed while they are copied. `deep_verify_cache=True` re-hashes on every
+hit. The publisher checksum is verified when a body is published, not on every hit.
+Local integrity hashes do not establish publisher authenticity. Corrupt entries
+are misses online and errors offline. Per-identity POSIX process locks deduplicate writers, and
 atomic fsynced publication preserves previous generations on interrupted refresh.
 Staging uses copies, never writable hardlinks. There is no automatic eviction,
 except that `validation.materialize_validated` discards a staged body it rejects

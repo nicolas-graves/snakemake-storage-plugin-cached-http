@@ -37,6 +37,7 @@ Cache v1 layout:
 v1/<identity SHA-256>/
     lock
     <body SHA-256>         immutable completed generation
+    <body SHA-256>.stamp  best-effort stat stamp: this inode state hashed to that digest
     receipt.json          atomic current-generation pointer and integrity metadata
     partial               private resumable transfer, never a cache hit
     partial.json          strong ETag/Last-Modified, original and final target for resume
@@ -62,11 +63,41 @@ must actually provide these guarantees. Lock files remain permanently present;
 do not remove them while clients are running. No expired-lock guessing is needed:
 the OS releases locks on process exit.
 
-Every successful read verifies receipt shape, size, SHA-256 and available publisher
-checksum. Bodies must not be modified directly. Cache directories are trusted
-local storage, not a boundary against malicious users with write access.
-Materialization makes an independent atomic copy so a job cannot mutate cached
-bytes by editing a hardlink. No scientific format assumptions are applied.
+Every `inspect` verifies receipt shape, identity and body size. It trusts the
+receipt's SHA-256 without re-hashing only while the body's
+`(size, mtime_ns, ctime_ns, inode, device)` equals the stamp recorded when that
+digest was last verified (`<body SHA-256>.stamp`, a small JSON file next to the
+body). Any other state is hashed again and re-stamped. A stamp is also distrusted
+when it was taken less than 2 s after the body's last mtime or ctime, so coarse
+filesystem timestamps cannot hide a write made in the same tick. An in-place
+rewrite advances ctime even when its size and restored mtime are unchanged, so it
+invalidates the stamp; a replaced body changes inode or ctime; a missing or
+truncated body fails the size check.
+
+The stamp is a sidecar so the receipt and `SCHEMA` stay unchanged. It is written
+with a temporary file and an atomic rename, without a lock or fsync (concurrent
+writers record equivalent facts), and write errors are ignored: on a read-only
+cache every inspection simply hashes, as before. Older entries get a stamp on
+their first inspection; old plugin versions ignore the file. `discard` removes it.
+
+`materialize` hashes the bytes it copies and rejects a digest mismatch before the
+destination is replaced, raising `CorruptEntry` (a `FileNotFoundError`). A fetch
+that meets it downloads again, or fails with the offline error under `offline`;
+it does not call `discard`, which would take the identity lock it already holds.
+`Cache.inspect(request, deep=True)`, `Cache(deep_verify=True)` and the provider
+setting `deep_verify_cache` ignore stamps and hash on every inspection; use them
+on filesystems whose ctime or inode numbers are unreliable. The publisher checksum
+is verified where it is written (publication and the 304 path), against the same
+bytes whose SHA-256 becomes the body name, and is not recomputed by `inspect`.
+
+A normal `inspect` therefore does not notice corruption that leaves the metadata
+untouched (silent media corruption) or tampering that also restores ctime (root, a
+clock change, a forged stamp). Such bytes are caught when materialized and in deep
+mode, and inspection only reports metadata such as size before then. Bodies must not
+be modified directly. Cache directories are trusted local storage, not a boundary
+against malicious users with write access. Materialization makes an independent
+atomic copy so a job cannot mutate cached bytes by editing a hardlink. No scientific
+format assumptions are applied.
 
 Consumers may explicitly call `validation.validate_file` or
 `validation.materialize_validated` before publishing their own raw outputs.
