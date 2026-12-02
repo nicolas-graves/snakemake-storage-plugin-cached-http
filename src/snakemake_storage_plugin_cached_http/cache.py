@@ -19,6 +19,11 @@ from urllib.parse import parse_qsl, urlsplit, urlunsplit
 import httpx
 
 SCHEMA = 1
+# A stamp verified less than this long after its body's last change is distrusted
+# (as in git's racy index entries): coarse filesystem timestamps could hide a
+# same-tick write made after the stamp.
+RACY_NS = 2_000_000_000
+_now_ns = time.time_ns  # indirection so tests can move the clock
 REPRESENTATION_HEADERS = {"accept", "accept-language", "accept-encoding", "user-agent"}
 # CORS dimensions vary a response only for a request carrying these headers
 # (a browser's cross-origin request or preflight); without them, every client
@@ -111,13 +116,93 @@ def verify_publisher(path: Path, expected: str | None):
             raise ValueError("Publisher checksum mismatch")
 
 
-def atomic_copy(source: Path, destination: Path):
-    """Copy without hardlinks, publish atomically and sync the directory."""
+class CorruptEntry(FileNotFoundError):
+    """A cached body no longer has the SHA-256 its receipt names."""
+
+
+def _stamp_path(directory: Path, digest: str):
+    return directory / f"{digest}.stamp"
+
+
+def _read_stamp(path: Path):
+    """Return the stamp dict, or None when absent or malformed."""
+    try:
+        stamp = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    return stamp if isinstance(stamp, dict) else None
+
+
+def _write_stamp(path: Path, digest: str, st: os.stat_result):
+    """Record that this exact file state hashed to ``digest``; best effort.
+
+    No lock is needed: concurrent writers record equivalent truths. A lost or
+    unwritable stamp (e.g. a read-only shared cache) only costs a re-hash.
+    """
+    stamp = {
+        "sha256": digest,
+        "size": st.st_size,
+        "mtime_ns": st.st_mtime_ns,
+        "ctime_ns": st.st_ctime_ns,
+        "ino": st.st_ino,
+        "dev": st.st_dev,
+        "verified_ns": _now_ns(),
+    }
+    temporary = None
+    try:
+        fd, temporary = tempfile.mkstemp(prefix=".stamp-", dir=path.parent)
+        with os.fdopen(fd, "w") as stream:
+            json.dump(stamp, stream, sort_keys=True)
+        os.replace(temporary, path)
+    except OSError:
+        pass
+    finally:
+        if temporary is not None:
+            try:
+                Path(temporary).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _stamp_trusted(stamp: dict | None, digest: str, st: os.stat_result):
+    """True when ``stamp`` vouches for the body's current stat and is not racy."""
+    if stamp is None or stamp.get("sha256") != digest:
+        return False
+    current = {
+        "size": st.st_size,
+        "mtime_ns": st.st_mtime_ns,
+        "ctime_ns": st.st_ctime_ns,
+        "ino": st.st_ino,
+        "dev": st.st_dev,
+    }
+    if any(type(stamp.get(k)) is not int or stamp[k] != v for k, v in current.items()):
+        return False
+    verified = stamp.get("verified_ns")
+    return (
+        type(verified) is int
+        and verified - max(st.st_mtime_ns, st.st_ctime_ns) >= RACY_NS
+    )
+
+
+def atomic_copy(source: Path, destination: Path, *, expected_sha256: str | None = None):
+    """Copy without hardlinks, publish atomically and sync the directory.
+
+    With ``expected_sha256``, hash the bytes as they are copied and raise
+    ``CorruptEntry`` before publishing the destination on a mismatch.
+    """
     destination.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=".partial-", dir=destination.parent)
     try:
         with os.fdopen(fd, "wb") as output, source.open("rb") as stream:
-            shutil.copyfileobj(stream, output)
+            if expected_sha256 is None:
+                shutil.copyfileobj(stream, output)
+            else:
+                digest = hashlib.sha256()
+                while chunk := stream.read(1024 * 1024):
+                    digest.update(chunk)
+                    output.write(chunk)
+                if digest.hexdigest() != expected_sha256:
+                    raise CorruptEntry(f"Cached body {source.name} is corrupt")
             output.flush()
             os.fsync(output.fileno())
         os.replace(temporary, destination)
@@ -157,6 +242,8 @@ class Cache:
     """
 
     cache_dir: Path
+    # Always re-hash bodies in ``inspect`` instead of trusting their stat stamp.
+    deep_verify: bool = False
 
     def __post_init__(self):
         self.cache_dir = Path(self.cache_dir).expanduser() / "v1"
@@ -199,8 +286,13 @@ class Cache:
             finally:
                 fcntl.flock(stream, fcntl.LOCK_UN)
 
-    def inspect(self, request):
-        """Return a verified receipt, or None on missing/corrupt data; no network."""
+    def inspect(self, request, *, deep=False):
+        """Return a verified receipt, or None on missing/corrupt data; no network.
+
+        The body's SHA-256 is re-computed only when its stat stamp (see
+        ``_write_stamp``) no longer matches, or when ``deep`` or ``deep_verify``
+        asks for it. ``materialize`` hashes the bytes it hands out regardless.
+        """
         identity = self.identity(request)
         directory = self._get_cache_path(identity)
         try:
@@ -219,11 +311,8 @@ class Cache:
             ):
                 return None
             body = directory / digest
-            if (
-                type(receipt["size"]) is not int
-                or body.stat().st_size != receipt["size"]
-                or checksum(body) != digest
-            ):
+            st = body.stat()
+            if type(receipt["size"]) is not int or st.st_size != receipt["size"]:
                 return None
             for name in ("retrieved_at", "checked_at", "mtime"):
                 if (
@@ -242,7 +331,17 @@ class Cache:
             ):
                 if receipt.get(name) is not None and not isinstance(receipt[name], str):
                     return None
-            verify_publisher(body, receipt.get("publisher_checksum"))
+            # The publisher checksum was verified against these bytes when the
+            # receipt was written; the SHA-256 vouches for them from here on.
+            stamp = _stamp_path(directory, digest)
+            if (
+                deep
+                or self.deep_verify
+                or not _stamp_trusted(_read_stamp(stamp), digest, st)
+            ):
+                if checksum(body) != digest:
+                    return None
+                _write_stamp(stamp, digest, st)
             return receipt
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return None
@@ -288,6 +387,9 @@ class Cache:
             digest = checksum(snapshot)
             os.replace(snapshot, directory / digest)
             sync_directory(directory)
+            # The rename moved ctime: stat after it, so the stamp matches.
+            body_stat = (directory / digest).stat()
+            _write_stamp(_stamp_path(directory, digest), digest, body_stat)
             now = time.time()
             allowed = {
                 k: v
@@ -309,7 +411,7 @@ class Cache:
                 "schema": SCHEMA,
                 "identity": identity.document,
                 "sha256": digest,
-                "size": (directory / digest).stat().st_size,
+                "size": body_stat.st_size,
                 "retrieved_at": now,
                 "checked_at": now if remotely_checked else 0,
                 "mtime": 0,
@@ -341,6 +443,7 @@ class Cache:
             (directory / "receipt.json").unlink()
             sync_directory(directory)
             (directory / digest).unlink(missing_ok=True)
+            _stamp_path(directory, digest).unlink(missing_ok=True)
             return True
 
     def import_file(self, request, filepath, *, metadata=None, publisher_checksum=None):
@@ -363,7 +466,20 @@ class Cache:
         return self.import_file(request, filepath)
 
     def materialize(self, request, destination):
-        source = self.get(request)
-        if source is None:
+        """Copy the verified body out, hashing the bytes actually copied.
+
+        Raises ``CorruptEntry`` (a ``FileNotFoundError``) when they no longer
+        match the receipt's SHA-256; nothing is published to ``destination``.
+        Callers holding the identity lock must not ``discard`` on that error:
+        a fresh publication replaces the entry.
+        """
+        receipt = self.inspect(request)
+        if receipt is None:
             raise FileNotFoundError("No verified cached representation")
-        atomic_copy(source, Path(destination))
+        directory = self._get_cache_path(request)
+        digest = receipt["sha256"]
+        try:
+            atomic_copy(directory / digest, Path(destination), expected_sha256=digest)
+        except CorruptEntry:
+            _stamp_path(directory, digest).unlink(missing_ok=True)
+            raise

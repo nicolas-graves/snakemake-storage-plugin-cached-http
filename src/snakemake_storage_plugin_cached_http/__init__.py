@@ -122,6 +122,13 @@ class StorageProviderSettings(SettingsBase):
             "env_var": True,
         },
     )
+    deep_verify_cache: bool = field(
+        default=False,
+        metadata={
+            "help": "Re-hash every cached body on each inspection instead of trusting its stat stamp (slower; for filesystems with unreliable ctime or inode numbers).",
+            "env_var": True,
+        },
+    )
     max_concurrent_downloads: int = field(
         default=3,
         metadata={
@@ -199,7 +206,12 @@ class StorageProvider(StorageProviderBase):
             )
         # Set up cache
         self.cache = (
-            Cache(cache_dir=Path(self.settings.cache)) if self.settings.cache else None
+            Cache(
+                cache_dir=Path(self.settings.cache),
+                deep_verify=self.settings.deep_verify_cache,
+            )
+            if self.settings.cache
+            else None
         )
 
         # Initialize shared client for bounding connections and pipelining

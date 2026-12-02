@@ -18,6 +18,7 @@ from .cache import (
     CORS_REQUEST_HEADERS,
     REPRESENTATION_HEADERS,
     Cache,
+    CorruptEntry,
     RequestIdentity,
     verify_publisher,
 )
@@ -156,8 +157,13 @@ async def _fetch(provider, cache, identity, destination, policy):
     async with cache.lock(identity):
         receipt = await io(cache.inspect, identity)
         if reusable(provider, identity.url, receipt, policy):
-            await io(cache.materialize, identity, destination)
-            return receipt
+            try:
+                await io(cache.materialize, identity, destination)
+                return receipt
+            except CorruptEntry:
+                # The body rotted since inspect trusted its stamp. Do not
+                # discard: that takes the lock held here. Publishing replaces it.
+                receipt = None
         if policy == "offline":
             raise FileNotFoundError("Offline cache miss or corrupt representation")
 

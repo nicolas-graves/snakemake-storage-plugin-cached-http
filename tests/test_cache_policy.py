@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import multiprocessing
+import os
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,7 +20,12 @@ from snakemake_storage_plugin_cached_http import (
     StorageProvider,
     StorageProviderSettings,
 )
-from snakemake_storage_plugin_cached_http.cache import Cache, RequestIdentity
+from snakemake_storage_plugin_cached_http import cache as cache_module
+from snakemake_storage_plugin_cached_http.cache import (
+    Cache,
+    CorruptEntry,
+    RequestIdentity,
+)
 
 URL = "https://example.test/data?geo=FR&geo=DE&blank="
 
@@ -589,3 +595,226 @@ async def test_304_checks_new_publisher_checksum(tmp_path):
     assert p.cache.inspect(RequestIdentity.create(url)) == first
     assert (tmp_path / "out").read_bytes() == b"public"
     await p._client.aclose()
+
+
+@pytest.fixture
+def trusted_clock(monkeypatch):
+    """Stamps written during the test are far enough in the future to be non-racy."""
+    real = time.time_ns
+    monkeypatch.setattr(cache_module, "_now_ns", lambda: real() + 10_000_000_000)
+
+
+@pytest.fixture
+def hashes(monkeypatch):
+    """Names of the files hashed by the cache, in order."""
+    calls = []
+    real = cache_module.checksum
+
+    def counting(path, algorithm="sha256"):
+        calls.append(Path(path).name)
+        return real(path, algorithm)
+
+    monkeypatch.setattr(cache_module, "checksum", counting)
+    return calls
+
+
+def imported(tmp_path, payload=b"public", **kwargs):
+    cache = Cache(tmp_path / "cache", **kwargs)
+    source = tmp_path / "input"
+    source.write_bytes(payload)
+    receipt = cache.import_file(request(), source)
+    return cache, receipt, cache._get_cache_path(request())
+
+
+def forge_stamp(directory, digest):
+    """Make the stamp vouch for the body's current state, as after a verification."""
+    path = directory / digest
+    cache_module._write_stamp(directory / f"{digest}.stamp", digest, path.stat())
+
+
+def test_inspect_trusts_the_stamp_without_hashing(tmp_path, trusted_clock, hashes):
+    cache, receipt, directory = imported(tmp_path)
+    assert (directory / f"{receipt['sha256']}.stamp").exists()
+    hashes.clear()
+    assert cache.inspect(request()) == receipt
+    assert cache.inspect(request()) == receipt
+    assert cache.get(request()) == directory / receipt["sha256"]
+    assert hashes == []
+    assert cache.inspect(request(), deep=True) == receipt
+    assert hashes == [receipt["sha256"]]
+
+
+def test_deep_verify_cache_hashes_every_inspection(tmp_path, trusted_clock, hashes):
+    cache, receipt, _ = imported(tmp_path, deep_verify=True)
+    hashes.clear()
+    assert cache.inspect(request()) == receipt
+    assert cache.inspect(request()) == receipt
+    assert len(hashes) == 2
+
+
+def test_inspect_without_a_stamp_hashes_and_stamps(tmp_path, trusted_clock, hashes):
+    cache, receipt, directory = imported(tmp_path)
+    stamp = directory / f"{receipt['sha256']}.stamp"
+    stamp.unlink()
+    hashes.clear()
+    assert cache.inspect(request()) == receipt
+    assert len(hashes) == 1 and stamp.exists()
+    assert cache.inspect(request()) == receipt
+    assert len(hashes) == 1
+    stamp.write_text("not JSON")
+    assert cache.inspect(request()) == receipt
+    assert len(hashes) == 2
+
+
+def test_same_size_rewrite_with_restored_mtime_is_detected(tmp_path, trusted_clock):
+    cache, receipt, directory = imported(tmp_path)
+    body = directory / receipt["sha256"]
+    before = body.stat()
+    time.sleep(0.05)  # let ctime advance on filesystems with coarse timestamps
+    body.write_bytes(b"PUBLIC")
+    os.utime(body, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert body.stat().st_size == before.st_size
+    assert body.stat().st_mtime_ns == before.st_mtime_ns
+    assert cache.inspect(request()) is None
+
+
+def test_replaced_body_is_detected(tmp_path, trusted_clock):
+    cache, receipt, directory = imported(tmp_path)
+    body = directory / receipt["sha256"]
+    replacement = directory / "replacement"
+    replacement.write_bytes(b"PUBLIC")
+    os.replace(replacement, body)
+    assert cache.inspect(request()) is None
+
+
+def test_truncated_or_missing_body_fails_without_hashing(
+    tmp_path, trusted_clock, hashes
+):
+    cache, receipt, directory = imported(tmp_path)
+    body = directory / receipt["sha256"]
+    hashes.clear()
+    body.write_bytes(b"pub")
+    assert cache.inspect(request()) is None
+    body.unlink()
+    assert cache.inspect(request()) is None
+    assert hashes == []
+
+
+def test_receipt_mismatches_are_detected(tmp_path, trusted_clock):
+    cache, receipt, directory = imported(tmp_path)
+    path = directory / "receipt.json"
+    # The digest names a body holding other bytes of the same size.
+    other = hashlib.sha256(b"other!").hexdigest()
+    (directory / other).write_bytes(b"public")
+    path.write_text(json.dumps({**receipt, "sha256": other}))
+    assert cache.inspect(request()) is None
+    # A valid body and stamp, but a receipt written for another identity.
+    foreign = {**receipt["identity"], "url": "https://example.test/other"}
+    path.write_text(json.dumps({**receipt, "identity": foreign}))
+    assert cache.inspect(request()) is None
+    path.write_text(json.dumps({**receipt, "size": 7}))
+    assert cache.inspect(request()) is None
+    path.write_text(json.dumps(receipt))
+    assert cache.inspect(request()) == receipt
+
+
+def test_a_fresh_stamp_is_racy_and_hashes_again(tmp_path, hashes):
+    cache, receipt, directory = imported(tmp_path)
+    hashes.clear()
+    assert cache.inspect(request()) == receipt
+    assert len(hashes) == 1  # verified within RACY_NS of the last change
+
+
+def test_unwritable_stamps_leave_inspection_correct(tmp_path, monkeypatch, hashes):
+    cache, receipt, directory = imported(tmp_path)
+    (directory / f"{receipt['sha256']}.stamp").unlink()
+
+    def denied(*args, **kwargs):
+        raise PermissionError("read-only cache")
+
+    monkeypatch.setattr(cache_module.tempfile, "mkstemp", denied)
+    hashes.clear()
+    assert cache.inspect(request()) == receipt
+    assert cache.inspect(request()) == receipt
+    assert len(hashes) == 2
+    assert not list(directory.glob("*.stamp"))
+    (directory / receipt["sha256"]).write_bytes(b"broken")
+    assert cache.inspect(request()) is None
+
+
+def test_discard_removes_the_stamp(tmp_path, trusted_clock):
+    cache, receipt, directory = imported(tmp_path)
+    stamp = directory / f"{receipt['sha256']}.stamp"
+    assert stamp.exists()
+    assert cache.discard(request(), receipt["sha256"])
+    assert not stamp.exists()
+    assert not (directory / receipt["sha256"]).exists()
+
+
+def test_metadata_tampering_that_forges_the_stamp_is_a_documented_gap(
+    tmp_path, trusted_clock
+):
+    cache, receipt, directory = imported(tmp_path)
+    body = directory / receipt["sha256"]
+    body.write_bytes(b"PUBLIC")
+    forge_stamp(directory, receipt["sha256"])
+    # A normal inspection trusts the stamp; deep mode and materialization do not.
+    assert cache.inspect(request()) == receipt
+    assert cache.inspect(request(), deep=True) is None
+    destination = tmp_path / "out"
+    destination.write_bytes(b"previous")
+    with pytest.raises(CorruptEntry):
+        cache.materialize(request(), destination)
+    assert destination.read_bytes() == b"previous"
+    assert not list(tmp_path.glob(".partial-*"))
+    assert not list(directory.glob(".partial-*"))
+    assert not (directory / f"{receipt['sha256']}.stamp").exists()
+    assert cache.inspect(request()) is None  # the dropped stamp forces a re-hash
+
+
+@pytest.mark.asyncio
+async def test_fetch_downloads_again_when_a_stamped_body_is_corrupt(
+    tmp_path, trusted_clock, monkeypatch
+):
+    p = provider(tmp_path, policy="immutable")
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(200, content=b"public")
+
+    transport(p, handler)
+
+    def forbidden(*args):
+        raise AssertionError("discard would take the lock held by fetch")
+
+    monkeypatch.setattr(Cache, "discard", forbidden)
+    await p.fetch(URL, tmp_path / "out")
+    digest = p.cache.inspect(request())["sha256"]
+    directory = p.cache._get_cache_path(request())
+    (directory / digest).write_bytes(b"PUBLIC")
+    forge_stamp(directory, digest)
+    assert len(calls) == 1
+    await p.fetch(URL, tmp_path / "out")
+    assert len(calls) == 2
+    assert (tmp_path / "out").read_bytes() == b"public"
+    assert p.cache.inspect(request(), deep=True)["sha256"] == digest
+    await p._client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_offline_fetch_reports_a_corrupt_stamped_body(tmp_path, trusted_clock):
+    p = provider(tmp_path, policy="offline")
+    source = tmp_path / "input"
+    source.write_bytes(b"public")
+    receipt = p.cache.import_file(request(), source)
+    directory = p.cache._get_cache_path(request())
+    (directory / receipt["sha256"]).write_bytes(b"PUBLIC")
+    forge_stamp(directory, receipt["sha256"])
+
+    async def forbidden(*args, **kwargs):
+        raise AssertionError("offline network request")
+
+    p.httpr = forbidden
+    with pytest.raises(FileNotFoundError, match="Offline cache miss or corrupt"):
+        await p.fetch(URL, tmp_path / "out")
